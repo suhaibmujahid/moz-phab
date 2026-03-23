@@ -14,6 +14,7 @@ from callee import Contains
 from mozphab import environment, exceptions, helpers, mozphab, repository
 from mozphab.commands import submit
 from mozphab.commits import Commit
+from mozphab.conduit import ConduitAPIError
 
 from .conftest import search_diff, search_rev
 
@@ -65,6 +66,7 @@ class Args(argparse.Namespace):
         force=False,
         single=False,
         end_rev=environment.DEFAULT_END_REV,
+        ai=False,
     ):
         self.command = command
         self.reviewer = reviewer
@@ -76,6 +78,7 @@ class Args(argparse.Namespace):
         self.force = force
         self.single = single
         self.end_rev = end_rev
+        self.ai = ai
 
 
 # noinspection PyPep8Naming,PyBroadException
@@ -1052,6 +1055,155 @@ class TestUpdateCommitSummary(unittest.TestCase):
             transactions, Commit(bug_id=None), {"fields": {"bugzilla.bug-id": ""}}
         )
         self.assertEqual([], transactions)
+
+
+@mock.patch("mozphab.commands.submit.conduit")
+@mock.patch("mozphab.commands.submit.Repository")
+class TestAIReview(unittest.TestCase):
+    """Tests for the --ai flag in the submit command."""
+
+    def _make_commit(self, rev_id=None, submit_flag=True):
+        c = commit(
+            bug_id="1", reviewers=(["alice"], []), rev_id=rev_id, submit=submit_flag
+        )
+        c.rev_phid = "PHID-DREV-%s" % (rev_id or "new")
+        c.title_preview = c.title
+        return c
+
+    def _setup_repo(self, m_repo, commits):
+        m_repo.phab_url = "http://example.test"
+        m_repo.get_diff.return_value = mock.MagicMock(
+            phid="PHID-DIFF-1", id="1", changes=[]
+        )
+        m_repo.commit_stack.return_value = commits
+        m_repo.args = mock.MagicMock()
+        m_repo.check_vcs.return_value = None
+        m_repo.before_submit.return_value = None
+        m_repo.after_submit.return_value = None
+        m_repo.cleanup.return_value = None
+        m_repo.finalize.return_value = None
+        m_repo.refresh_commit_stack.return_value = None
+        m_repo.amend_commit.return_value = None
+
+    def _setup_conduit(self, m_conduit, num_commits=1):
+        m_conduit.check.return_value = None
+        m_conduit.check_for_invalid_reviewers.return_value = []
+        m_conduit.get_revisions.return_value = []
+        m_conduit.upload_files_from_diff.return_value = None
+        m_conduit.submit_diff.return_value = {"phid": "PHID-DIFF-1", "diffid": "1"}
+        m_conduit.create_revision.return_value = {
+            "object": {"id": "123", "phid": "PHID-DREV-123"}
+        }
+        m_conduit.update_revision.return_value = {
+            "object": {"id": "456", "phid": "PHID-DREV-456"}
+        }
+        m_conduit.set_diff_property.return_value = None
+        m_conduit.request_ai_review.return_value = {}
+
+    @mock.patch("mozphab.commands.submit.validate_commit_stack")
+    @mock.patch("mozphab.commands.submit.logger")
+    def test_ai_review_requested_for_each_commit(
+        self, m_logger, m_validate, m_repo, m_conduit
+    ):
+        commits = [self._make_commit(), self._make_commit()]
+        for c in commits:
+            c.submit = True
+        self._setup_repo(m_repo, commits)
+        self._setup_conduit(m_conduit, num_commits=2)
+        m_validate.return_value = ([], {})
+
+        args = Args(ai=True)
+        args.message = None
+        args.yes = True
+        args.lesscontext = False
+        args.no_stack = False
+        args.force = False
+        args.force_vcs = False
+        args.safe_mode = False
+
+        submit._submit(m_repo, args)
+
+        assert m_conduit.request_ai_review.call_count == 2
+
+    @mock.patch("mozphab.commands.submit.validate_commit_stack")
+    @mock.patch("mozphab.commands.submit.logger")
+    def test_ai_review_not_called_without_flag(
+        self, m_logger, m_validate, m_repo, m_conduit
+    ):
+        commits = [self._make_commit()]
+        self._setup_repo(m_repo, commits)
+        self._setup_conduit(m_conduit)
+        m_validate.return_value = ([], {})
+
+        args = Args(ai=False)
+        args.message = None
+        args.yes = True
+        args.lesscontext = False
+        args.no_stack = False
+        args.force = False
+        args.force_vcs = False
+        args.safe_mode = False
+
+        submit._submit(m_repo, args)
+
+        m_conduit.request_ai_review.assert_not_called()
+
+    @mock.patch("mozphab.commands.submit.validate_commit_stack")
+    @mock.patch("mozphab.commands.submit.logger")
+    def test_ai_review_failure_does_not_abort_submission(
+        self, m_logger, m_validate, m_repo, m_conduit
+    ):
+        commits = [self._make_commit()]
+        self._setup_repo(m_repo, commits)
+        self._setup_conduit(m_conduit)
+        m_conduit.request_ai_review.side_effect = ConduitAPIError(
+            "AI service unavailable"
+        )
+        m_validate.return_value = ([], {})
+
+        args = Args(ai=True)
+        args.message = None
+        args.yes = True
+        args.lesscontext = False
+        args.no_stack = False
+        args.force = False
+        args.force_vcs = False
+        args.safe_mode = False
+
+        # Should not raise — submission completes despite AI review failure
+        result = submit._submit(m_repo, args)
+        assert result is not None
+        m_logger.warning.assert_any_call(
+            "Failed to request AI review for D%s.", mock.ANY
+        )
+
+    @mock.patch("mozphab.commands.submit.validate_commit_stack")
+    @mock.patch("mozphab.commands.submit.logger")
+    def test_ai_review_skipped_for_non_submitted_commits(
+        self, m_logger, m_validate, m_repo, m_conduit
+    ):
+        submitted = self._make_commit()
+        submitted.submit = True
+        skipped = self._make_commit()
+        skipped.submit = False
+        commits = [skipped, submitted]
+        self._setup_repo(m_repo, commits)
+        self._setup_conduit(m_conduit)
+        m_validate.return_value = ([], {})
+
+        args = Args(ai=True)
+        args.message = None
+        args.yes = True
+        args.lesscontext = False
+        args.no_stack = False
+        args.force = False
+        args.force_vcs = False
+        args.safe_mode = False
+
+        submit._submit(m_repo, args)
+
+        # Only called once for the submitted commit, not for the skipped one
+        assert m_conduit.request_ai_review.call_count == 1
 
 
 if __name__ == "__main__":

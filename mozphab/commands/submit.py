@@ -9,7 +9,7 @@ from typing import List
 
 from mozphab import environment
 from mozphab.commits import Commit
-from mozphab.conduit import conduit
+from mozphab.conduit import ConduitAPIError, conduit
 from mozphab.config import config
 from mozphab.exceptions import Error
 from mozphab.helpers import (
@@ -676,6 +676,13 @@ def _submit(repo: Repository, args: argparse.Namespace) -> List[Commit]:
         commit.rev_id = rev["object"]["id"]
         commit.rev_phid = rev["object"]["phid"]
 
+        if args.ai:
+            try:
+                with wait_message("Requesting AI review..."):
+                    conduit.request_ai_review(commit.rev_id)
+            except ConduitAPIError:
+                logger.warning("Failed to request AI review for D%s.", commit.rev_id)
+
         revision_url = "%s/D%s" % (repo.phab_url, commit.rev_id)
 
         # Append/replace div rev url to/in commit description.
@@ -863,6 +870,11 @@ def add_submit_arguments(parser):
         "-s",
         action="store_true",
         help="Submit a single commit.",
+    )
+    parser.add_argument(
+        "--ai",
+        action="store_true",
+        help="Request an AI-generated review for each submitted revision.",
     )
     parser.add_argument(
         "start_rev",
